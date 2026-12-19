@@ -4,6 +4,8 @@ SABERA GLASS イベント参加システム（ハッカソン向けプロトタ�
 
 状態: 企画・設計段階。接続検証ページのみ実装。**実機では未検証。**
 
+企画は `docs/concept.md`、SABERA の仕様は `docs/sabera-sdk-notes.md`、実機検証の項目と結果は `docs/hardware-validation.md`。
+
 ## 接続検証ページ（spike/）
 
 ブラウザの Web Bluetooth から、公式 SDK を使わずに公開 Bluetooth コマンド仕様で直接グラスと通信できるかを確かめるページ。
