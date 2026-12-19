@@ -1,0 +1,9 @@
+{
+  "name": "sabera-event",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test spike/packets.test.js",
+    "spike": "python3 -m http.server 8080 --bind 127.0.0.1 --directory spike"
+  }
+}
