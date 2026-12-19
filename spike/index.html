@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SABERA 接続検証</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;700&display=swap" rel="stylesheet">
+<style>
+  body { font-family: 'Noto Sans JP', sans-serif; margin: 0; padding: 16px; background: #f5f5f4; color: #1c1917; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  h2 { font-size: 14px; margin: 0 0 8px; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  section { background: #fff; border: 1px solid #d6d3d1; border-radius: 8px; padding: 12px; }
+  button { font: inherit; padding: 6px 12px; border: 1px solid #a8a29e; border-radius: 6px; background: #fff; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  input, select { font: inherit; padding: 5px 8px; border: 1px solid #a8a29e; border-radius: 6px; }
+  input[type=text] { width: 100%; box-sizing: border-box; margin-bottom: 8px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+  .value { font-variant-numeric: tabular-nums; }
+  #log { grid-column: 1 / -1; }
+  #logBody { font: 12px/1.5 ui-monospace, monospace; height: 260px; overflow: auto; white-space: pre-wrap; background: #1c1917; color: #e7e5e4; padding: 8px; border-radius: 6px; }
+  p { margin: 0 0 8px; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>SABERA 接続検証（Web Bluetooth）</h1>
+<main>
+  <section>
+    <h2>接続</h2>
+    <div class="row">
+      <button id="connect">接続</button>
+      <button id="disconnect" disabled>切断</button>
+      <span id="state">未接続</span>
+    </div>
+    <div class="row">
+      <button id="status" disabled>状態を取得</button>
+      <span id="statusOut" class="value">-</span>
+    </div>
+  </section>
+
+  <section>
+    <h2>表示</h2>
+    <input id="text" type="text" value="こんにちは SABERA">
+    <div class="row">
+      <button id="showCanvas" disabled>キャンバスに表示</button>
+      <button id="showPlain" disabled>汎用テキストで表示</button>
+      <button id="home" disabled>ホームへ戻る</button>
+    </div>
+    <p id="textBytes" class="value"></p>
+  </section>
+
+  <section>
+    <h2>タッチ操作</h2>
+    <p>最後の操作: <span id="lastKey" class="value">-</span></p>
+    <p>受信した順（直近10件）: <span id="keyHistory" class="value">-</span></p>
+  </section>
+
+  <section>
+    <h2>頭の動き（IMU）</h2>
+    <div class="row">
+      <button id="imuStart" disabled>開始</button>
+      <button id="imuStop" disabled>停止</button>
+      <button id="imuCsv" disabled>記録をCSVで保存</button>
+    </div>
+    <p class="value">pitch <span id="pitch">-</span>° / yaw <span id="yaw">-</span>° / <span id="imuRate">-</span> 件/秒</p>
+    <p>判定（暫定しきい値）: <span id="headGesture" class="value">-</span></p>
+  </section>
+
+  <section>
+    <h2>マイク</h2>
+    <div class="row">
+      <label>チャンネル <select id="micChannel"><option>0</option><option>1</option><option selected>2</option></select></label>
+      <button id="micOpen" disabled>開く</button>
+      <button id="micClose" disabled>閉じる</button>
+      <button id="micDump" disabled>受信データを保存</button>
+    </div>
+    <p class="value"><span id="micRate">-</span> バイト/秒、<span id="micPackets">0</span> パケット</p>
+    <p>受信データは圧縮形式（Opus）のままです。この画面では再生・解析しません。</p>
+  </section>
+
+  <section id="log">
+    <div class="row"><h2 style="margin:0">ログ</h2><button id="logClear">消去</button></div>
+    <div id="logBody"></div>
+  </section>
+</main>
+
+<script type="module">
+import * as P from './packets.js';
+
+const $ = (id) => document.getElementById(id);
+const needsConnection = ['disconnect', 'status', 'showCanvas', 'showPlain', 'home', 'imuStart', 'imuStop', 'micOpen', 'micClose'];
+
+let device = null;
+let writeChar = null;
+let writeQueue = Promise.resolve();
+
+function log(msg) {
+  const t = new Date().toISOString().slice(11, 23);
+  const el = $('logBody');
+  el.textContent += `${t} ${msg}\n`;
+  if (el.textContent.length > 200000) el.textContent = el.textContent.slice(-100000);
+  el.scrollTop = el.scrollHeight;
+}
+
+function setConnected(on) {
+  for (const id of needsConnection) $(id).disabled = !on;
+  $('connect').disabled = on;
+  $('state').textContent = on ? `接続中: ${device?.name ?? '(名前なし)'}` : '未接続';
+}
+
+// 書き込みは1つずつ順に行う（GATT は並行操作できない）。
+function send(bytes, label) {
+  writeQueue = writeQueue.then(async () => {
+    if (!writeChar) throw new Error('未接続');
+    log(`送信 ${label}: ${P.hex(bytes)}`);
+    if (writeChar.properties.writeWithoutResponse) await writeChar.writeValueWithoutResponse(bytes);
+    else await writeChar.writeValueWithResponse(bytes);
+  }).catch((e) => log(`送信失敗 ${label}: ${e.message}`));
+  return writeQueue;
+}
+
+const props = (c) => Object.entries({
+  read: c.properties.read, write: c.properties.write,
+  writeWithoutResponse: c.properties.writeWithoutResponse, notify: c.properties.notify, indicate: c.properties.indicate,
+}).filter(([, v]) => v).map(([k]) => k).join(',');
+
+$('connect').onclick = async () => {
+  if (!navigator.bluetooth) { log('このブラウザは Web Bluetooth に対応していません（Chrome を使用）'); return; }
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [P.UUID.commandService, P.UUID.audioService],
+    });
+    log(`選択: ${device.name ?? '(名前なし)'} id=${device.id}`);
+    device.addEventListener('gattserverdisconnected', () => { log('切断されました'); writeChar = null; setConnected(false); });
+    const gatt = await device.gatt.connect();
+
+    const cmd = await gatt.getPrimaryService(P.UUID.commandService);
+    writeChar = await cmd.getCharacteristic(P.UUID.commandWrite);
+    log(`送信用: ${props(writeChar)}`);
+    const notifyChar = await cmd.getCharacteristic(P.UUID.commandNotify);
+    log(`受信用: ${props(notifyChar)}`);
+    notifyChar.addEventListener('characteristicvaluechanged', (e) => onCommand(e.target.value));
+    await notifyChar.startNotifications();
+
+    try {
+      const audio = await gatt.getPrimaryService(P.UUID.audioService);
+      const audioChar = await audio.getCharacteristic(P.UUID.audioNotify);
+      log(`音声用: ${props(audioChar)}`);
+      audioChar.addEventListener('characteristicvaluechanged', (e) => onAudio(e.target.value));
+      await audioChar.startNotifications();
+    } catch (e) {
+      log(`音声サービスを開けません: ${e.message}`);
+    }
+    setConnected(true);
+  } catch (e) {
+    log(`接続失敗: ${e.message}`);
+    setConnected(false);
+  }
+};
+
+$('disconnect').onclick = () => device?.gatt?.disconnect();
+$('status').onclick = () => send(P.requestSystemStatus(), '状態要求');
+$('home').onclick = () => send(P.openScreen(P.SCREEN.home), 'ホーム');
+
+function updateTextBytes() {
+  const n = new TextEncoder().encode($('text').value).length;
+  $('textBytes').textContent = `${n} バイト（キャンバスは1要素173バイトまで、汎用テキストは200バイトまで）`;
+}
+$('text').oninput = updateTextBytes;
+updateTextBytes();
+
+$('showCanvas').onclick = () => {
+  try {
+    const el = { id: 0, x: 16, y: 16, width: P.CANVAS.width - 32, height: P.CANVAS.height - 32, text: $('text').value };
+    send(P.canvasText([el], { clear: true }), 'キャンバス');
+  } catch (e) { log(e.message); }
+};
+$('showPlain').onclick = async () => {
+  try {
+    const body = P.plainText($('text').value);
+    await send(P.openScreen(P.SCREEN.text), '汎用テキスト画面');
+    await send(body, '本文');
+  } catch (e) { log(e.message); }
+};
+
+// ---- 受信 ----
+const keyHistory = [];
+function onCommand(view) {
+  const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  const msg = P.parse(bytes);
+  if (msg.kind === 'imu') { onImu(msg); return; }
+  log(`受信 ${msg.kind}: ${P.hex(bytes)}`);
+  if (msg.kind === 'key') {
+    $('lastKey').textContent = `${msg.name} (${new Date().toISOString().slice(17, 23)})`;
+    keyHistory.push(msg.name);
+    $('keyHistory').textContent = keyHistory.slice(-10).join(' → ');
+  } else if (msg.kind === 'status') {
+    const yn = (v, a, b) => (v === null ? '不明' : v ? a : b);
+    $('statusOut').textContent = `電池 ${msg.battery ?? '?'}% / ${yn(msg.worn, '装着中', '未装着')} / ${yn(msg.charging, '充電中', '非充電')}`;
+  }
+}
+
+// ---- IMU ----
+const imuRecord = [];
+let imuCount = 0;
+const recent = []; // 直近1.5秒のサンプル
+let lastHeadGestureAt = 0;
+
+// 暫定しきい値。実機で記録したCSVを見て調整する前提。
+const NOD = { windowMs: 1000, downDeg: 8, returnDeg: 3 };
+const SHAKE = { windowMs: 1200, swingDeg: 10 };
+
+function yawDelta(a, b) { let d = a - b; while (d > 180) d -= 360; while (d < -180) d += 360; return d; }
+
+function detectHeadGesture(now) {
+  if (now - lastHeadGestureAt < 1500 || recent.length < 5) return null;
+  const last = recent[recent.length - 1];
+  const nodWin = recent.filter((s) => now - s.t <= NOD.windowMs);
+  const base = nodWin[0];
+  const ext = nodWin.reduce((m, s) => (Math.abs(s.pitch - base.pitch) > Math.abs(m.pitch - base.pitch) ? s : m), base);
+  const yawSpan = Math.max(...nodWin.map((s) => Math.abs(yawDelta(s.yaw, base.yaw))));
+  if (Math.abs(ext.pitch - base.pitch) >= NOD.downDeg && Math.abs(last.pitch - base.pitch) <= NOD.returnDeg && yawSpan < SHAKE.swingDeg) {
+    return 'うなずき';
+  }
+  const shakeWin = recent.filter((s) => now - s.t <= SHAKE.windowMs);
+  const rel = shakeWin.map((s) => yawDelta(s.yaw, shakeWin[0].yaw));
+  if (Math.max(...rel) - Math.min(...rel) >= SHAKE.swingDeg * 2 && Math.abs(rel[rel.length - 1]) <= SHAKE.swingDeg / 2) {
+    // 往復（極値が2つ以上の向きに出る）を要求する
+    const iMax = rel.indexOf(Math.max(...rel)), iMin = rel.indexOf(Math.min(...rel));
+    if (Math.min(iMax, iMin) > 0) return '首振り';
+  }
+  return null;
+}
+
+function onImu(m) {
+  imuCount++;
+  imuRecord.push(m);
+  $('imuCsv').disabled = false;
+  $('pitch').textContent = m.pitchDeg.toFixed(1);
+  $('yaw').textContent = m.yawDeg.toFixed(1);
+  const now = m.timestampMs;
+  recent.push({ t: now, pitch: m.pitchDeg, yaw: m.yawDeg });
+  while (recent.length && now - recent[0].t > 1500) recent.shift();
+  const g = detectHeadGesture(now);
+  if (g) {
+    lastHeadGestureAt = now;
+    recent.length = 0;
+    $('headGesture').textContent = `${g} (${new Date().toISOString().slice(17, 23)})`;
+    log(`頭の動き: ${g}`);
+  }
+}
+
+$('imuStart').onclick = () => send(P.imuStart(), 'IMU開始');
+$('imuStop').onclick = () => send(P.imuStop(), 'IMU停止');
+$('imuCsv').onclick = () => {
+  const rows = ['timestampMs,ax,ay,az,gx,gy,gz,pitch,yaw',
+    ...imuRecord.map((m) => [m.timestampMs, ...m.accelMg, ...m.gyroDps, m.pitchDeg, m.yawDeg].join(','))];
+  download(new Blob([rows.join('\n')], { type: 'text/csv' }), 'imu.csv');
+};
+
+// ---- マイク ----
+const audioChunks = [];
+let audioBytes = 0;
+let audioPackets = 0;
+function onAudio(view) {
+  const bytes = new Uint8Array(view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength));
+  if (audioPackets < 5) log(`音声 ${bytes.length}バイト: ${P.hex(bytes.subarray(0, 24))}${bytes.length > 24 ? ' …' : ''}`);
+  audioPackets++;
+  audioBytes += bytes.length;
+  // 解析用に「長さ(2バイトLE) + データ」の並びで保持する
+  audioChunks.push(Uint8Array.from([bytes.length & 0xff, bytes.length >> 8]), bytes);
+  $('micPackets').textContent = audioPackets;
+  $('micDump').disabled = false;
+}
+$('micOpen').onclick = () => send(P.micOpen(Number($('micChannel').value)), 'マイクを開く');
+$('micClose').onclick = () => send(P.micClose(), 'マイクを閉じる');
+$('micDump').onclick = () => download(new Blob(audioChunks, { type: 'application/octet-stream' }), 'mic-raw.bin');
+
+setInterval(() => {
+  $('imuRate').textContent = imuCount; imuCount = 0;
+  $('micRate').textContent = audioBytes; audioBytes = 0;
+}, 1000);
+
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+$('logClear').onclick = () => { $('logBody').textContent = ''; };
+window.addEventListener('beforeunload', () => device?.gatt?.disconnect());
+</script>
+</body>
+</html>
